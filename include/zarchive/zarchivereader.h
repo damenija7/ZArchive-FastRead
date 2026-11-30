@@ -28,7 +28,7 @@ public:
 	};
 
 	static ZArchiveReader* OpenFromFile(const std::filesystem::path& path);
-	static ZArchiveReader* OpenFromStream(std::unique_ptr<std::istream>&& stream);
+	static ZArchiveReader* OpenFromStream(int fd);
 
 	~ZArchiveReader();
 
@@ -62,7 +62,7 @@ private:
 	CacheBlock* m_lruChainLast;
 	std::unordered_map<uint64_t, CacheBlock*> m_blockLookup;
 
-	ZArchiveReader(std::unique_ptr<std::istream>&& stream, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
+	ZArchiveReader(int fd, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
 
 	CacheBlock* GetCachedBlock(uint64_t blockIndex);
 	CacheBlock* RecycleLRUBlock(uint64_t newBlockIndex);
@@ -70,11 +70,12 @@ private:
 
 	void RegisterBlock(CacheBlock* block, uint64_t blockIndex);
 	void UnregisterBlock(CacheBlock* block);
-	bool LoadBlock(CacheBlock* block);
+	bool LoadBlock(CacheBlock* block, uint8_t* decompression_buffer);
 
 	static std::string_view GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset);
 
-	std::unique_ptr<std::istream> m_stream;
+	// std::unique_ptr<std::istream> m_stream;
+	int m_fd;
 	std::vector<_ZARCHIVE::CompressionOffsetRecord> m_offsetRecords;
 	std::vector<uint8_t> m_nameTable;
 	std::vector<_ZARCHIVE::FileDirectoryEntry> m_fileTree;

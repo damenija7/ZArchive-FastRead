@@ -1,22 +1,43 @@
 #include "zarchive/zarchivereader.h"
 #include "zarchive/zarchivecommon.h"
 
+#include <cstdint>
+#include <fcntl.h>
 #include <fstream>
 
 #include <zstd.h>
 #include <cassert>
-
-static uint64_t _istream_getFileSize(std::istream& stream)
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+static uint64_t _istream_getFileSize(const int fd)
 {
-	stream.seekg(0, std::ios_base::end);
-	return (uint64_t)stream.tellg();
+    // uint64_t file_size = 0;
+    struct stat st {};
+    if (fstat(fd,&st) != 0)
+        return 0;
+    return static_cast<uint64_t>(st.st_size);
 }
 
-static bool _istream_readBytes(std::istream& stream, uint64_t offset, void* buffer, uint32_t size)
+static bool _istream_readBytes(const int fd, uint64_t offset, void* buffer, uint32_t size)
 {
-	stream.seekg(offset, std::ios_base::beg);
-	stream.read((char*)buffer, size);
-	return stream.gcount() == size;
+    auto* ptr = static_cast<uint8_t*>(buffer);
+    uint32_t remaining = size;
+    while (remaining > 0) {
+        ssize_t n = pread(fd, ptr, remaining, static_cast<off_t>(offset));
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+        }
+        else if (n == 0)
+            return false;
+
+        ptr += n;
+        offset += n;
+        remaining -= static_cast<uint32_t>(n);
+
+    }
+    return true;
 }
 
 static uint64_t _getValidElementCount(uint64_t size, uint64_t elementSize)
@@ -28,24 +49,25 @@ static uint64_t _getValidElementCount(uint64_t size, uint64_t elementSize)
 
 ZArchiveReader* ZArchiveReader::OpenFromFile(const std::filesystem::path& path)
 {
-	auto file = std::make_unique<std::ifstream>(path, std::ios_base::in | std::ios_base::binary);
-	if (!file->is_open())
+	// auto file = std::make_unique<std::ifstream>(path, std::ios_base::in | std::ios_base::binary);
+	int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
 		return nullptr;
 
-	return ZArchiveReader::OpenFromStream(std::move(file));
+	return ZArchiveReader::OpenFromStream(std::move(fd));
 }
 
-ZArchiveReader* ZArchiveReader::OpenFromStream(std::unique_ptr<std::istream>&& stream)
+ZArchiveReader* ZArchiveReader::OpenFromStream(int fd)
 {
-	if(stream == nullptr)
+	if(fd < 0)
 		return nullptr;
 
-	uint64_t fileSize = _istream_getFileSize(*stream);
+	uint64_t fileSize = _istream_getFileSize(fd);
 	if (fileSize <= sizeof(_ZARCHIVE::Footer))
 		return nullptr;
 	// read footer
 	_ZARCHIVE::Footer footer;
-	if (!_istream_readBytes(*stream, fileSize - sizeof(_ZARCHIVE::Footer), &footer, sizeof(_ZARCHIVE::Footer)))
+	if (!_istream_readBytes(fd, fileSize - sizeof(_ZARCHIVE::Footer), &footer, sizeof(_ZARCHIVE::Footer)))
 		return nullptr;
 	_ZARCHIVE::Footer::Deserialize(&footer, &footer);
 	// validate footer
@@ -71,18 +93,18 @@ ZArchiveReader* ZArchiveReader::OpenFromStream(std::unique_ptr<std::istream>&& s
 	// read offset records
 	std::vector<_ZARCHIVE::CompressionOffsetRecord> offsetRecords;
 	offsetRecords.resize(_getValidElementCount(footer.sectionOffsetRecords.size, sizeof(_ZARCHIVE::CompressionOffsetRecord)));
-	if (offsetRecords.empty() || !_istream_readBytes(*stream, footer.sectionOffsetRecords.offset, offsetRecords.data(), (uint32_t)(offsetRecords.size() * sizeof(_ZARCHIVE::CompressionOffsetRecord))))
+	if (offsetRecords.empty() || !_istream_readBytes(fd, footer.sectionOffsetRecords.offset, offsetRecords.data(), (uint32_t)(offsetRecords.size() * sizeof(_ZARCHIVE::CompressionOffsetRecord))))
 		return nullptr;
 	_ZARCHIVE::CompressionOffsetRecord::Deserialize(offsetRecords.data(), offsetRecords.size(), offsetRecords.data());
 	// read name table
 	std::vector<uint8_t> nameTable;
 	nameTable.resize(footer.sectionNames.size);
-	if (!_istream_readBytes(*stream, footer.sectionNames.offset, nameTable.data(), (uint32_t)(nameTable.size() * sizeof(uint8_t))))
+	if (!_istream_readBytes(fd, footer.sectionNames.offset, nameTable.data(), (uint32_t)(nameTable.size() * sizeof(uint8_t))))
 		return nullptr;
 	// read file tree
 	std::vector<_ZARCHIVE::FileDirectoryEntry> fileTree;
 	fileTree.resize(_getValidElementCount(footer.sectionFileTree.size, sizeof(_ZARCHIVE::FileDirectoryEntry)));
-	if (fileTree.empty() || !_istream_readBytes(*stream, footer.sectionFileTree.offset, fileTree.data(), (uint32_t)(fileTree.size() * sizeof(_ZARCHIVE::FileDirectoryEntry))))
+	if (fileTree.empty() || !_istream_readBytes(fd, footer.sectionFileTree.offset, fileTree.data(), (uint32_t)(fileTree.size() * sizeof(_ZARCHIVE::FileDirectoryEntry))))
 		return nullptr;
 	_ZARCHIVE::FileDirectoryEntry::Deserialize(fileTree.data(), fileTree.size(), fileTree.data());
 	// verify file tree
@@ -94,12 +116,12 @@ ZArchiveReader* ZArchiveReader::OpenFromStream(std::unique_ptr<std::istream>&& s
 	// read meta data
 	// todo
 
-	ZArchiveReader* cfs = new ZArchiveReader(std::move(stream), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
+	ZArchiveReader* cfs = new ZArchiveReader(std::move(fd), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
 	return cfs;
 }
 
-ZArchiveReader::ZArchiveReader(std::unique_ptr<std::istream>&& stream, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize) :
-	m_stream(std::move(stream)), m_offsetRecords(std::move(offsetRecords)), m_nameTable(std::move(nameTable)), m_fileTree(std::move(fileTree)),
+ZArchiveReader::ZArchiveReader(int fd, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize) :
+	m_fd(std::move(fd)), m_offsetRecords(std::move(offsetRecords)), m_nameTable(std::move(nameTable)), m_fileTree(std::move(fileTree)),
 	m_compressedDataOffset(compressedDataOffset), m_compressedDataSize(compressedDataSize)
 {
 	m_blockCount = (uint64_t)m_offsetRecords.size() * _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
@@ -226,7 +248,6 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
 {
 	if (nodeHandle >= m_fileTree.size())
 		return 0;
-	std::unique_lock<std::mutex> _lock(m_accessMutex);
 	auto& file = m_fileTree.at(nodeHandle);
 	if (!file.IsFile())
 		return 0;
@@ -239,15 +260,24 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
 	uint64_t rawReadOffset = fileOffset + offset;
 	uint64_t remainingBytes = bytesToRead;
 	uint8_t* bufferU8 = (uint8_t*)buffer;
+
+	static thread_local CacheBlock block = [] {
+        CacheBlock b{};
+        b.data = new uint8_t[_ZARCHIVE::COMPRESSED_BLOCK_SIZE];
+        b.next = b.prev = nullptr;
+        return b;
+	}();
+	static thread_local uint8_t decompressionBuffer[_ZARCHIVE::COMPRESSED_BLOCK_SIZE];
 	while (remainingBytes > 0)
 	{
 		uint64_t blockIdx = rawReadOffset / _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
 		uint32_t blockOffset = (uint32_t)(rawReadOffset % _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
 		uint32_t stepSize = std::min<uint32_t>(remainingBytes, _ZARCHIVE::COMPRESSED_BLOCK_SIZE - blockOffset);
-		CacheBlock* block = GetCachedBlock(blockIdx);
-		if (!block)
-			return 0;
-		std::memcpy(bufferU8, block->data + blockOffset, stepSize);
+
+		block.blockIndex = blockIdx;
+		if (!LoadBlock(&block, decompressionBuffer)) return 0;
+
+		std::memcpy(bufferU8, block.data + blockOffset, stepSize);
 		rawReadOffset += stepSize;
 		remainingBytes -= stepSize;
 		bufferU8 += stepSize;
@@ -267,7 +297,7 @@ ZArchiveReader::CacheBlock* ZArchiveReader::GetCachedBlock(uint64_t blockIndex)
 		return nullptr;
 	// not in cache
 	CacheBlock* newBlock = RecycleLRUBlock(blockIndex);
-	if (!LoadBlock(newBlock))
+	if (!LoadBlock(newBlock, m_blockDecompressionBuffer.data()))
 	{
 		UnregisterBlock(newBlock);
 		return nullptr;
@@ -324,7 +354,7 @@ void ZArchiveReader::UnregisterBlock(CacheBlock* block)
 	block->blockIndex = 0xFFFFFFFFFFFFFFFF;
 }
 
-bool ZArchiveReader::LoadBlock(CacheBlock* block)
+bool ZArchiveReader::LoadBlock(CacheBlock* block, uint8_t* decompression_buffer)
 {
 	uint32_t recordIndex = (uint32_t)(block->blockIndex / _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
 	uint32_t recordSubIndex = (uint32_t)(block->blockIndex % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD);
@@ -343,15 +373,18 @@ bool ZArchiveReader::LoadBlock(CacheBlock* block)
 	if ((offset + compressedSize) > m_compressedDataSize)
 		return false;
 	offset += m_compressedDataOffset;
-	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
 	{
-		// uncompressed block, read directly into cached block
-		return _istream_readBytes(*m_stream, offset, block->data, compressedSize);
+    	// std::unique_lock<std::mutex> _lock(m_accessMutex);
+    	if (compressedSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
+    	{
+    		// uncompressed block, read directly into cached block
+    		return _istream_readBytes(m_fd, offset, block->data, compressedSize);
+    	}
+    	if (!_istream_readBytes(m_fd, offset, decompression_buffer, compressedSize))
+    		return false;
 	}
-	if (!_istream_readBytes(*m_stream, offset, m_blockDecompressionBuffer.data(), compressedSize))
-		return false;
 	// decompress
-	size_t outputSize = ZSTD_decompress(block->data, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, m_blockDecompressionBuffer.data(), compressedSize);
+	size_t outputSize = ZSTD_decompress(block->data, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, decompression_buffer, compressedSize);
 	return outputSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
 }
 
