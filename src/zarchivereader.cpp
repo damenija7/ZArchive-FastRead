@@ -125,26 +125,6 @@ ZArchiveReader::ZArchiveReader(int fd, std::vector<_ZARCHIVE::CompressionOffsetR
 	m_compressedDataOffset(compressedDataOffset), m_compressedDataSize(compressedDataSize)
 {
 	m_blockCount = (uint64_t)m_offsetRecords.size() * _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
-	m_blockDecompressionBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
-	// init cache
-	uint64_t cacheSize = 1024 * 1024 * 4; // 4MiB
-	if ((cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE) != 0)
-		cacheSize += (_ZARCHIVE::COMPRESSED_BLOCK_SIZE - (cacheSize % _ZARCHIVE::COMPRESSED_BLOCK_SIZE));
-	m_cacheDataBuffer.resize(cacheSize);
-	// create cache blocks and init LRU chain
-	m_cacheBlocks.resize(cacheSize / _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
-	m_lruChainFirst = m_cacheBlocks.data() + 0;
-	m_lruChainLast = m_cacheBlocks.data() + m_cacheBlocks.size() - 1;
-	CacheBlock* prevBlock = nullptr;
-	for (size_t i = 0; i < m_cacheBlocks.size(); i++)
-	{
-		m_cacheBlocks[i].blockIndex = 0xFFFFFFFFFFFFFFFF;
-		m_cacheBlocks[i].data = m_cacheDataBuffer.data() + i * _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
-		m_cacheBlocks[i].prev = prevBlock;
-		m_cacheBlocks[i].next = m_cacheBlocks.data() + i + 1;
-		prevBlock = m_cacheBlocks.data() + i;
-	}
-	m_cacheBlocks.back().next = nullptr;
 }
 
 ZArchiveReader::~ZArchiveReader()
@@ -264,7 +244,6 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
 	static thread_local CacheBlock block = [] {
         CacheBlock b{};
         b.data = new uint8_t[_ZARCHIVE::COMPRESSED_BLOCK_SIZE];
-        b.next = b.prev = nullptr;
         return b;
 	}();
 	static thread_local uint8_t decompressionBuffer[_ZARCHIVE::COMPRESSED_BLOCK_SIZE];
@@ -285,74 +264,7 @@ uint64_t ZArchiveReader::ReadFromFile(ZArchiveNodeHandle nodeHandle, uint64_t of
 	return bytesToRead;
 }
 
-ZArchiveReader::CacheBlock* ZArchiveReader::GetCachedBlock(uint64_t blockIndex)
-{
-	auto it = m_blockLookup.find(blockIndex);
-	if (it != m_blockLookup.end())
-	{
-		MarkBlockAsMRU(it->second);
-		return it->second;
-	}
-	if (blockIndex >= m_blockCount)
-		return nullptr;
-	// not in cache
-	CacheBlock* newBlock = RecycleLRUBlock(blockIndex);
-	if (!LoadBlock(newBlock, m_blockDecompressionBuffer.data()))
-	{
-		UnregisterBlock(newBlock);
-		return nullptr;
-	}
-	return newBlock;
-}
 
-ZArchiveReader::CacheBlock* ZArchiveReader::RecycleLRUBlock(uint64_t newBlockIndex)
-{
-	CacheBlock* recycledBlock = m_lruChainFirst;
-	UnregisterBlock(recycledBlock);
-	RegisterBlock(recycledBlock, newBlockIndex);
-	MarkBlockAsMRU(recycledBlock);
-	return recycledBlock;
-}
-
-void ZArchiveReader::MarkBlockAsMRU(ZArchiveReader::CacheBlock* block)
-{
-	if (!block->next)
-		return; // already at the end of the list (MRU)
-	// remove from linked list
-	if (!block->prev)
-	{
-		m_lruChainFirst = block->next;
-		block->next->prev = nullptr;
-	}
-	else if (!block->next)
-	{
-		m_lruChainLast->next = block;
-		m_lruChainLast = block;
-	}
-	else
-	{
-		block->prev->next = block->next;
-		block->next->prev = block->prev;
-	}
-	// attach at the end
-	block->prev = m_lruChainLast;
-	block->next = nullptr;
-	m_lruChainLast->next = block;
-	m_lruChainLast = block;
-}
-
-void ZArchiveReader::RegisterBlock(CacheBlock* block, uint64_t blockIndex)
-{
-	block->blockIndex = blockIndex;
-	m_blockLookup.emplace(blockIndex, block);
-}
-
-void ZArchiveReader::UnregisterBlock(CacheBlock* block)
-{
-	if (block->blockIndex != 0xFFFFFFFFFFFFFFFF)
-		m_blockLookup.erase(block->blockIndex);
-	block->blockIndex = 0xFFFFFFFFFFFFFFFF;
-}
 
 bool ZArchiveReader::LoadBlock(CacheBlock* block, uint8_t* decompression_buffer)
 {

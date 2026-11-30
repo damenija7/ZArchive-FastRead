@@ -49,27 +49,11 @@ private:
 	{
 		uint8_t* data;
 		uint64_t blockIndex;
-		// linked-list for LRU
-		CacheBlock* prev;
-		CacheBlock* next;
 	};
-
-	std::mutex m_accessMutex;
-
-	std::vector<uint8_t> m_cacheDataBuffer;
-	std::vector<CacheBlock> m_cacheBlocks;
-	CacheBlock* m_lruChainFirst;
-	CacheBlock* m_lruChainLast;
-	std::unordered_map<uint64_t, CacheBlock*> m_blockLookup;
 
 	ZArchiveReader(int fd, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
 
-	CacheBlock* GetCachedBlock(uint64_t blockIndex);
-	CacheBlock* RecycleLRUBlock(uint64_t newBlockIndex);
-	void MarkBlockAsMRU(CacheBlock* block);
 
-	void RegisterBlock(CacheBlock* block, uint64_t blockIndex);
-	void UnregisterBlock(CacheBlock* block);
 	bool LoadBlock(CacheBlock* block, uint8_t* decompression_buffer);
 
 	static std::string_view GetName(const std::vector<uint8_t>& nameTable, uint32_t nameOffset);
@@ -82,6 +66,4 @@ private:
 	uint64_t m_compressedDataOffset;
 	uint64_t m_compressedDataSize;
 	uint64_t m_blockCount;
-
-	std::vector<uint8_t> m_blockDecompressionBuffer;
 };
